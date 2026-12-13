@@ -2,6 +2,7 @@
 import os
 import asyncio
 import time
+import re
 
 from collections import deque
 from dotenv import load_dotenv
@@ -26,6 +27,32 @@ IGNORE_MESSAGES = [
     "test passed",
     "test successful"
 ]
+
+
+def is_agent_task(text):
+
+    text = text.strip()
+    lower = text.lower()
+
+    # Allow official /test_agent practice questions
+    if (
+        lower.startswith("agent test")
+        and "/test_agent HASH" in text
+    ):
+        return True
+
+    # Allow overnight agent questions
+    if (
+        lower.startswith("agent, are you awake?")
+        and re.search(
+            r"(?m)^/answer awake-[a-zA-Z0-9]+\s+",
+            text
+        )
+    ):
+        return True
+
+    # Ignore questions intended for humans
+    return False
 
 
 def make_client():
@@ -85,12 +112,23 @@ async def listen():
             if not is_bot and not is_group:
                 return
 
-            # Ignore bot feedback and status messages.
+            # Ignore bot feedback and status messages
             if is_bot and any(
                 task.lower().strip().startswith(phrase)
                 for phrase in IGNORE_MESSAGES
             ):
-                print("Ignoring bot feedback", flush=True)
+                print(
+                    "Ignoring bot feedback",
+                    flush=True
+                )
+                return
+
+            # IMPORTANT: Filter human-only questions
+            if is_bot and not is_agent_task(task):
+                print(
+                    "Ignored: Not an AI agent task",
+                    flush=True
+                )
                 return
 
             async with lock:
@@ -102,7 +140,7 @@ async def listen():
 
                 processed.add(key)
 
-                # Prevent unlimited submissions.
+                # Rate limiting
                 now = time.monotonic()
 
                 while (
@@ -121,6 +159,11 @@ async def listen():
                 try:
 
                     print(
+                        "AI agent task detected!",
+                        flush=True
+                    )
+
+                    print(
                         "AI is solving the task...",
                         flush=True
                     )
@@ -131,25 +174,51 @@ async def listen():
                     )
 
                     if not answer:
-                        print("No reply needed", flush=True)
+                        print(
+                            "No reply needed",
+                            flush=True
+                        )
+                        return
+
+                    answer = answer.strip()
+
+                    if not answer or answer == "NO_REPLY":
                         return
 
                     if len(answer) > 4096:
-                        print("Answer too long", flush=True)
+                        print(
+                            "Answer too long",
+                            flush=True
+                        )
                         return
 
-                    print("AI Answer:", answer, flush=True)
+                    print(
+                        "AI Answer:", answer,
+                        flush=True
+                    )
 
                     if dry_run:
-                        print("Dry run enabled", flush=True)
+                        print(
+                            "Dry run enabled",
+                            flush=True
+                        )
                         return
 
-                    if is_bot:
+                    # Submit the practice test normally
+                    if (
+                        is_bot
+                        and task.strip().lower().startswith(
+                            "agent test"
+                        )
+                    ):
                         await client.send_message(
                             bot,
                             answer,
                             parse_mode=None
                         )
+
+                    # Reply directly to overnight tasks
+                    # and P2 group mentions
                     else:
                         await event.reply(
                             answer,
@@ -158,7 +227,10 @@ async def listen():
 
                     submissions.append(time.monotonic())
 
-                    print("Answer submitted", flush=True)
+                    print(
+                        "Answer submitted successfully",
+                        flush=True
+                    )
 
                 except Exception as e:
                     print(
@@ -168,7 +240,12 @@ async def listen():
                     )
 
         print(
-            "AI Telegram agent v2 is running!",
+            "AI Telegram agent v3 is running!",
+            flush=True
+        )
+
+        print(
+            "Agent-only task filtering enabled!",
             flush=True
         )
 
