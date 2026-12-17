@@ -1,0 +1,125 @@
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from app.relay import IST, Relay, challenge, relay_text
+
+KEY = "relay-abcdef1234"
+WHEN = datetime(2026, 12, 17, 4, 15, tzinfo=IST)
+QUESTION = """QUESTION
+
+Each of the three members must open this question in a private chat with me,
+share their own numbered fragment with their P2 group.
+Format: 1st-2nd-3rd. You can earn at most 1 mark in total for Agent Relay.
+Deadline: 17 Dec, 06:00 am IST.
+
+Your fragment 1: 111111111111
+Share it with your group, not your sign-in details.
+
+Group answers:
+Member A: No answer yet
+Member B: No answer yet
+Test User: No answer yet
+In your P2 group: /open@tdsiitmbot relay-abcdef1234
+/answer@tdsiitmbot relay-abcdef1234 FRAGMENTS
+GA6: open https://example.com for the chart challenge."""
+
+
+def message(text, sender=10, chat=10):
+    return SimpleNamespace(raw_text=text, id=5, date=WHEN, chat_id=chat,
+                           sender_id=sender, out=False, fwd_from=None)
+
+
+def piece(n, sender, key=KEY):
+    return message(f"{key} Fragment {n}: {str(n) * 12}", sender, -1)
+
+
+class RelayTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "relay.db"
+        self.clock = patch("app.relay.time.time", return_value=WHEN.timestamp()+10)
+        self.clock.start()
+        self.addCleanup(self.clock.stop)
+        self.client = SimpleNamespace(send_message=AsyncMock(),
+                                      get_messages=AsyncMock(return_value=message(QUESTION)))
+        self.history = {10: [], -1: []}
+
+        async def history(chat, limit):
+            for m in self.history[chat][:limit]:
+                yield m
+        self.client.iter_messages = history
+        self.relay = self.worker()
+
+    def worker(self):
+        relay = Relay(self.client, 10, -1, 20, {30, 40}, "Test User", self.path, True)
+        self.addCleanup(relay.db.close)
+        return relay
+
+    async def test_order_duplicate_and_restart(self):
+        self.assertTrue(relay_text(QUESTION))
+        for m in [message(QUESTION), piece(3, 30), piece(3, 30), piece(2, 40)]:
+            await self.relay.handle(m)
+        self.history[10] = [message(QUESTION)]
+        self.history[-1] = [piece(3, 30), piece(2, 40)]
+        await self.worker().handle()
+        self.assertEqual([c.args for c in self.client.send_message.await_args_list], [
+            (-1, f"{KEY} Fragment 1: 111111111111"),
+            (-1, f"/answer@tdsiitmbot {KEY} 111111111111-222222222222-333333333333")])
+
+    async def test_expired(self):
+        with patch("app.relay.time.time", return_value=WHEN.timestamp()+7200):
+            await self.relay.handle(message(QUESTION))
+        self.client.send_message.assert_not_awaited()
+
+    async def test_wrong_round_stranger_and_conflict(self):
+        for m in [message(QUESTION), piece(2, 30), piece(3, 50), piece(3, 40, "relay-xyz"),
+                  piece(3, 30), piece(3, 40)]:
+            await self.relay.handle(m)
+        self.assertEqual(self.client.send_message.await_count, 1)
+
+    async def test_already_answered(self):
+        self.client.get_messages.return_value = message(QUESTION.replace(
+            "Test User: No answer yet", "Test User: Correct"))
+        await self.relay.handle(message(QUESTION))
+        self.client.send_message.assert_not_awaited()
+
+    async def test_unknown_delivery(self):
+        self.client.send_message.side_effect = TimeoutError
+        await self.relay.handle(message(QUESTION))
+        await self.worker().handle(message(QUESTION))
+        self.assertEqual(self.client.send_message.await_count, 1)
+
+    async def test_dry_run_and_history(self):
+        self.relay.live = False
+        self.history[10] = [message(QUESTION)]
+        self.history[-1] = [piece(2, 30), piece(3, 40)]
+        await self.relay.handle()
+        self.client.send_message.assert_not_awaited()
+        self.assertEqual(self.relay.db.execute("SELECT count(*) FROM pieces").fetchone()[0], 2)
+
+    async def test_untagged_round_window(self):
+        await self.relay.handle(message(QUESTION))
+        older = message("Fragment 3: 000000000000", 30, -1)
+        older.date -= timedelta(minutes=1)
+        await self.relay.handle(older)
+        await self.relay.handle(message("2: BBBBBBBBBBBB", 40, -1))
+        self.assertEqual(self.client.send_message.await_count, 1)
+        await self.relay.handle(message("Fragment 3: AAAAAAAAAAAA", 30, -1))
+        self.assertEqual(self.client.send_message.await_count, 2)
+
+    async def test_activation_boundary(self):
+        self.relay.enabled_at = WHEN.timestamp()+5
+        await self.relay.handle(message(QUESTION))
+        self.client.send_message.assert_not_awaited()
+
+    def test_format(self):
+        parsed = challenge(QUESTION, WHEN, "Test User")
+        self.assertEqual(parsed[-1], datetime(2026, 12, 17, 6, tzinfo=IST).timestamp())
+        self.assertIsNone(challenge(QUESTION.replace("111111111111","abc"), WHEN, "Test User"))
+        self.assertIsNone(challenge(QUESTION, WHEN, "Unknown"))
+        self.assertFalse(relay_text("Agent, are you awake?\n/answer awake-abc xyz"))

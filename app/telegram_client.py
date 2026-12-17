@@ -10,26 +10,13 @@ from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 
 from app.agent import solve
+from app.relay import Relay, challenge, relay_text
+from app.routing import Inbox
 
 load_dotenv()
 
 
-IGNORE_MESSAGES = [
-    "open a question from games",
-    "incorrect answer",
-    "wrong answer",
-    "correct answer",
-    "answer accepted",
-    "already submitted",
-    "time expired",
-    "no active question",
-    "try again later",
-    "test passed",
-    "test successful"
-]
-
-
-def is_agent_task(text):
+def uses_original_solver(text):
 
     text = text.strip()
     lower = text.lower()
@@ -51,7 +38,7 @@ def is_agent_task(text):
     ):
         return True
 
-    # Ignore questions intended for humans
+    # Other formats go through the course inbox.
     return False
 
 
@@ -74,7 +61,7 @@ async def listen():
     submissions = deque()
 
     dry_run = (
-        os.getenv("DRY_RUN", "true").lower() == "true"
+        os.getenv("DRY_RUN", "true").lower() != "false"
     )
 
     try:
@@ -88,6 +75,18 @@ async def listen():
 
         group_id = int(os.environ["TG_GROUP_ID"])
 
+        if not bot.bot or (bot.username or "").lower() != "tdsiitmbot":
+            raise RuntimeError("Check configured course bot identity")
+        inbox = Inbox.configured(dry_run)
+        relay = await Relay.configured(client, bot, group_id, dry_run)
+
+        @client.on(events.MessageEdited(chats=[bot.id, group_id], incoming=True))
+        async def edited(event):
+            if relay_text(event.raw_text or ""):
+                await handler(event)
+            elif event.chat_id == bot.id and event.sender_id == bot.id:
+                inbox.record(event, "review: course message edited")
+
         @client.on(events.NewMessage(
             chats=[bot.id, group_id],
             incoming=True
@@ -96,13 +95,18 @@ async def listen():
 
             task = event.raw_text or ""
 
-            if not task.strip():
-                return
-
             is_bot = (
                 event.chat_id == bot.id
                 and event.sender_id == bot.id
             )
+
+            # Fragment coordination is independent of mentions and the AI solver.
+            if relay_text(task):
+                if is_bot and (not relay or not challenge(task, event.message.date, relay.owner)):
+                    inbox.record(event, "review: relay disabled or needs opening/status check")
+                elif relay and (is_bot or event.sender_id in relay.peers):
+                    await relay.handle(event.message)
+                return
 
             is_group = (
                 event.chat_id == group_id
@@ -112,23 +116,7 @@ async def listen():
             if not is_bot and not is_group:
                 return
 
-            # Ignore bot feedback and status messages
-            if is_bot and any(
-                task.lower().strip().startswith(phrase)
-                for phrase in IGNORE_MESSAGES
-            ):
-                print(
-                    "Ignoring bot feedback",
-                    flush=True
-                )
-                return
-
-            # IMPORTANT: Filter human-only questions
-            if is_bot and not is_agent_task(task):
-                print(
-                    "Ignored: Not an AI agent task",
-                    flush=True
-                )
+            if not is_bot and not task.strip():
                 return
 
             async with lock:
@@ -150,10 +138,17 @@ async def listen():
                     submissions.popleft()
 
                 if len(submissions) >= 3:
+                    if is_bot:
+                        inbox.record(event, "review: submission rate limit")
                     print(
                         "Rate limit: ignoring message",
                         flush=True
                     )
+                    return
+
+                if is_bot and not uses_original_solver(task):
+                    if await inbox.route(event, client):
+                        submissions.append(time.monotonic())
                     return
 
                 try:
@@ -191,11 +186,6 @@ async def listen():
                             flush=True
                         )
                         return
-
-                    print(
-                        "AI Answer:", answer,
-                        flush=True
-                    )
 
                     if dry_run:
                         print(
@@ -240,15 +230,17 @@ async def listen():
                     )
 
         print(
-            "AI Telegram agent v3 is running!",
+            "Telegram agent with course inbox is running!",
             flush=True
         )
 
         print(
-            "Agent-only task filtering enabled!",
+            "Relay and adaptive routing configured.",
             flush=True
         )
 
+        if relay:
+            await relay.handle()
         await client.run_until_disconnected()
 
     finally:
