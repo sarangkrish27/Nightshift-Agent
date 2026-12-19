@@ -123,3 +123,48 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(challenge(QUESTION.replace("111111111111","abc"), WHEN, "Test User"))
         self.assertIsNone(challenge(QUESTION, WHEN, "Unknown"))
         self.assertFalse(relay_text("Agent, are you awake?\n/answer awake-abc xyz"))
+
+    async def configured(self, **options):
+        env = dict(RELAY_NAME="Test User", RELAY_PEERS="30,40", RELAY_DB=str(self.path))
+        env.update(options)
+        self.client.get_me = AsyncMock(return_value=SimpleNamespace(id=20))
+        bot = SimpleNamespace(id=10, bot=True, username="tdsiitmbot")
+        with patch.dict("os.environ", env, clear=True):
+            relay = await Relay.configured(self.client, bot, -1, False)
+        self.addCleanup(relay.db.close)
+        return relay
+
+    async def test_live_without_since(self):
+        relay = await self.configured(RELAY_LIVE="true")
+        pasted = QUESTION.replace("fragment 1: 111111111111", "fragment 3: 333333333333")
+        self.history[10] = [message(QUESTION)]
+        self.history[-1] = [message(pasted, 30, -1), message("2) 222222222222", 40, -1)]
+        await relay.handle()
+        self.assertEqual(self.client.send_message.await_count, 2)
+        self.assertEqual(self.client.send_message.await_args.args,
+                         (-1, f"/answer@tdsiitmbot {KEY} 111111111111-222222222222-333333333333"))
+
+    async def test_live_requires_opt_in(self):
+        relay = await self.configured()
+        await relay.handle(message(QUESTION))
+        self.client.send_message.assert_not_awaited()
+        with self.assertRaises(ValueError):
+            await self.configured(RELAY_LIVE="1", RELAY_SINCE="invalid")
+
+    async def test_open_only_verified_invite_once(self):
+        invite = f"Agent Relay. Deadline: 17 Dec, 06:00 am IST. /open@tdsiitmbot {KEY}"
+        await self.relay.handle(message(invite, 30, -1))
+        await self.relay.handle(message(invite.replace("06:00", "03:00")))
+        self.client.send_message.assert_not_awaited()
+        await self.relay.handle(message(invite, 10, -1))
+        await self.relay.handle(message(invite))
+        self.client.send_message.assert_awaited_once_with(10, f"/open {KEY}", parse_mode=None)
+
+    async def test_recover_group_history_on_empty_db(self):
+        self.history[10] = [message(QUESTION)]
+        sent = piece(1, 20)
+        sent.out = True
+        self.history[-1] = [sent, piece(2, 30), piece(3, 40)]
+        await self.relay.handle()
+        self.assertEqual(self.client.send_message.await_count, 1)
+        self.assertTrue(self.client.send_message.await_args.args[1].startswith("/answer@"))

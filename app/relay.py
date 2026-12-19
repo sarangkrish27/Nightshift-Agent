@@ -11,13 +11,26 @@ IST = timezone(timedelta(hours=5, minutes=30))
 KEY = r"relay-[a-zA-Z0-9]{1,64}"
 PART = r"[0-9A-Fa-f]{12}"
 SHARE = re.compile(
-    rf"(?:(?P<key>{KEY})\s+)?(?:your\s+)?(?:fragment\s*)?"
-    rf"(?P<number>[123])\s*[:=-]\s*(?P<value>{PART})", re.I
+    rf"(?:(?P<key>{KEY})\s+)?(?:your\s+)?(?:fragment\s*#?\s*)?"
+    rf"(?P<number>[123])(?:\s*[:=.)-]\s*|\s+)(?P<value>{PART})", re.I
 )
 DEADLINE = re.compile(
     r"Deadline:\s*(\d{1,2} [a-z]{3})(?: (\d{4}))?,\s*"
     r"(\d{1,2}:\d{2}\s*[ap]m)\s+IST\b", re.I
 )
+
+
+def peer_share(text):
+    # Teammates sometimes paste the whole private question into the group.
+    # Only use the explicitly numbered line, bound to its matching round.
+    part = SHARE.fullmatch(text.strip())
+    if part:
+        return part
+    keys = set(re.findall(rf"\b{KEY}\b", text))
+    lines = re.findall(rf"(?im)^\s*Your fragment [123]:\s*{PART}\s*$", text)
+    if len(keys) == len(lines) == 1 and "agent relay" in text.lower():
+        return SHARE.fullmatch(f"{keys.pop()} {lines[0].strip()}")
+    return None
 
 
 def relay_text(text):
@@ -41,6 +54,14 @@ def challenge(text, sent_at, owner):
     entries = re.findall(rf"(?im)^\s*{re.escape(owner)}:\s*([^\n]+)$", status)
     if len(entries) != 1 or entries[0].strip().casefold() != "no answer yet":
         return None
+    due = deadline_time(deadline, sent_at)
+    if due is None:
+        return None
+    number, value = parts[0]
+    return opened[1], int(number), value, due.timestamp()
+
+
+def deadline_time(deadline, sent_at):
     stamp = sent_at.astimezone(IST)
     year = int(deadline[2] or stamp.year)
     clock = re.sub(r"\s+", "", deadline[3])
@@ -53,8 +74,19 @@ def challenge(text, sent_at, owner):
         return None
     if not stamp < due <= stamp + timedelta(days=1):
         return None
-    number, value = parts[0]
-    return opened[1], int(number), value, due.timestamp()
+    return due
+
+
+def invitation(text, sent_at):
+    keys = re.findall(rf"/open(?:@tdsiitmbot)?[ \t]+({KEY})\b", text)
+    deadlines = list(DEADLINE.finditer(text))
+    if (len(keys) != 1 or len(deadlines) != 1 or "agent relay" not in text.lower()
+            or "your fragment" in text.lower() or "group answers:" in text.lower()
+            or set(re.findall(rf"\b{KEY}\b", text)) != {keys[0]}):
+        return None
+    due = deadline_time(deadlines[0], sent_at)
+    if due:
+        return keys[0], due.timestamp()
 
 
 class Relay:
@@ -97,13 +129,21 @@ class Relay:
                 or group >= 0 or not bot.bot or bot.username.lower() != "tdsiitmbot"):
             raise ValueError("Check relay identities")
         path = Path(os.getenv("RELAY_DB", "~/.tds-relay/relay.db")).expanduser()
-        live = (not dry_run and os.getenv("DRY_RUN", "").lower() == "false"
-                and os.getenv("RELAY_LIVE") == "1")
+        flag = os.getenv("RELAY_LIVE", "").strip().lower()
+        live = not dry_run and flag in {"1", "true"}
+        since = os.getenv("RELAY_SINCE", "").strip()
+        # By default recover still-open questions after a restart. An explicit
+        # cutoff remains a hard lower bound, even when recovering history.
+        enabled_at = 0
+        if live and since:
+            if not re.fullmatch(r"[0-9]{1,10}", since) or not 0 < int(since) <= time.time():
+                raise ValueError("RELAY_SINCE must be blank or a past Unix timestamp in seconds")
+            enabled_at = int(since)
         relay = cls(client, bot.id, group, me, peers, owner, path, live)
-        if live:
-            relay.enabled_at = int(os.getenv("RELAY_SINCE", "0"))
-            if not 0 < relay.enabled_at <= time.time():
-                raise ValueError("Set RELAY_SINCE to the activation time in epoch seconds")
+        relay.enabled_at = enabled_at
+        if not live:
+            reason = "DRY_RUN must be false" if dry_run else "set RELAY_LIVE=1"
+            print("Relay DRY RUN:", reason, flush=True)
         return relay
 
     def active(self):
@@ -113,7 +153,23 @@ class Relay:
 
     def observe(self, message):
         text = (message.raw_text or "").strip()
-        if message.fwd_from or message.out:
+        if message.fwd_from:
+            return
+        if message.out:
+            # A redeploy can lose the local SQLite file. Recover our own
+            # previous group actions before trying to send them again.
+            if message.chat_id == self.group and message.sender_id == self.me:
+                for row in self.active():
+                    key = row["k"]
+                    if text.startswith(f"/answer@tdsiitmbot {key} "):
+                        actions = ("share", "answer")
+                    elif text == f"{key} Fragment {row['number']}: {row['value']}":
+                        actions = ("share",)
+                    else:
+                        continue
+                    with self.db:
+                        self.db.executemany("INSERT OR REPLACE INTO sends VALUES(?,?,?,'sent')",
+                                            [(self.scope, key, action) for action in actions])
             return
         if message.chat_id == self.bot and message.sender_id == self.bot:
             data = challenge(text, message.date, self.owner)
@@ -130,7 +186,7 @@ class Relay:
             return
         if message.chat_id != self.group or message.sender_id not in self.peers:
             return
-        part = SHARE.fullmatch(text)
+        part = peer_share(text)
         if not part:
             return
         rounds = self.active()
@@ -148,24 +204,40 @@ class Relay:
                                 (self.scope, row["k"], message.sender_id,
                                  int(part["number"]), part["value"]))
 
-    async def send_once(self, row, action, text):
-        args = (self.scope, row["k"], action)
+    async def open_invitation(self, message):
+        if (message.sender_id != self.bot or message.chat_id not in (self.bot, self.group)
+                or message.out or message.fwd_from or message.date.timestamp() < self.enabled_at):
+            return
+        invite = invitation(message.raw_text or "", message.date)
+        if not invite or invite[1] <= time.time() + 10:
+            return
+        key, due = invite
+        if self.db.execute("SELECT 1 FROM rounds WHERE scope=? AND k=?",
+                           (self.scope, key)).fetchone():
+            return
+        await self.send_once(key, "open", self.bot, f"/open {key}", due)
+
+    async def send_once(self, key, action, destination, text, due, row=None):
+        args = (self.scope, key, action)
         prior = self.db.execute(
             "SELECT status FROM sends WHERE scope=? AND k=? AND action=?", args
         ).fetchone()
         if prior:
+            if prior[0] == "unknown":
+                print("Relay delivery uncertain, check Telegram:", action, flush=True)
             return prior[0] == "sent"
         if not self.live:
             print("Relay dry run: would", action, flush=True)
             return True
-        # Recheck private status, identity and deadline just before each action.
-        original = await self.client.get_messages(self.bot, ids=row["source"])
-        expected = (row["k"], row["number"], row["value"], row["due"])
-        if (not original or original.out or original.fwd_from
-                or original.chat_id != self.bot or original.sender_id != self.bot
-                or challenge(original.raw_text or "", original.date, self.owner) != expected
-                or time.time() + 10 >= row["due"]):
-            print("Relay stopped: deadline or question status changed", flush=True)
+        if row is not None:
+            original = await self.client.get_messages(self.bot, ids=row["source"])
+            expected = (key, row["number"], row["value"], due)
+            if (not original or original.out or original.fwd_from
+                    or original.chat_id != self.bot or original.sender_id != self.bot
+                    or challenge(original.raw_text or "", original.date, self.owner) != expected):
+                print("Relay stopped: question status changed", flush=True)
+                return False
+        if time.time() + 10 >= due:
             return False
         with self.db:
             count = self.db.execute(
@@ -173,7 +245,7 @@ class Relay:
         if not count:
             return False
         # On timeout or crash retain 'unknown' for manual reconciliation.
-        await self.client.send_message(self.group, text, parse_mode=None)
+        await self.client.send_message(destination, text, parse_mode=None)
         with self.db:
             self.db.execute(
                 "UPDATE sends SET status='sent' WHERE scope=? AND k=? AND action=?", args)
@@ -184,34 +256,40 @@ class Relay:
         for row in self.active():
             key = row["k"]
             share = f"{key} Fragment {row['number']}: {row['value']}"
-            if not await self.send_once(row, "share", share):
+            if not await self.send_once(key, "share", self.group, share, row["due"], row):
                 continue
             pieces = self.db.execute("SELECT * FROM pieces WHERE scope=? AND k=?",
                                      (self.scope, key)).fetchall()
-            if len(pieces) < 2:
-                continue
             values = {row["number"]: row["value"]}
             values.update({p["number"]: p["value"] for p in pieces})
+            if len(pieces) < 2 and len(values) == len(pieces) + 1:
+                print("Relay waiting for fragments:", sorted({1, 2, 3} - values.keys()), flush=True)
+                continue
             if (len(pieces) != 2 or {p["sender"] for p in pieces} != self.peers
                     or set(values) != {1, 2, 3}):
                 print("Relay conflict: check fragment numbers and senders", flush=True)
                 continue
             joined = "-".join(values[i] for i in (1, 2, 3))
-            await self.send_once(row, "answer", f"/answer@tdsiitmbot {key} {joined}")
+            answer = f"/answer@tdsiitmbot {key} {joined}"
+            await self.send_once(key, "answer", self.group, answer, row["due"], row)
 
     async def handle(self, message=None):
         async with self.lock:
             try:
                 if message is None:
-                    async for item in self.client.iter_messages(self.bot, limit=30):
+                    recent = [item async for item in self.client.iter_messages(self.bot, limit=30)]
+                    for item in recent:
                         self.observe(item)
+                    for item in recent:
+                        await self.open_invitation(item)
                 else:
                     self.observe(message)
-                if not self.active():
-                    return
-                if message is None or message.chat_id == self.bot:
+                    await self.open_invitation(message)
+                if message is None or (message.chat_id == self.bot and self.active()):
                     async for item in self.client.iter_messages(self.group, limit=100):
                         self.observe(item)
+                        if message is None and item.sender_id == self.bot:
+                            await self.open_invitation(item)
                 await self.advance()
             except Exception as exc:
                 print("Relay requires review:", type(exc).__name__, flush=True)

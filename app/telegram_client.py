@@ -10,7 +10,7 @@ from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 
 from app.agent import solve
-from app.relay import Relay, challenge, relay_text
+from app.relay import Relay, challenge, invitation, relay_text
 from app.routing import Inbox
 
 load_dotenv()
@@ -53,6 +53,7 @@ def make_client():
 
 async def listen():
 
+    recovery = None
     client = make_client()
     await client.connect()
 
@@ -61,7 +62,7 @@ async def listen():
     submissions = deque()
 
     dry_run = (
-        os.getenv("DRY_RUN", "true").lower() != "false"
+        os.getenv("DRY_RUN", "true").strip().lower() != "false"
     )
 
     try:
@@ -78,7 +79,24 @@ async def listen():
         if not bot.bot or (bot.username or "").lower() != "tdsiitmbot":
             raise RuntimeError("Check configured course bot identity")
         inbox = Inbox.configured(dry_run)
-        relay = await Relay.configured(client, bot, group_id, dry_run)
+        try:
+            relay = await Relay.configured(client, bot, group_id, dry_run)
+        except ValueError as exc:
+            print("Relay disabled: check RELAY_PEERS, identities and RELAY_SINCE",
+                  type(exc).__name__, flush=True)
+            relay = None
+
+        if relay:
+            # StringSession does not persist the access hash for a supergroup.
+            try:
+                await client.get_input_entity(group_id)
+            except ValueError:
+                async for dialog in client.iter_dialogs():
+                    if dialog.is_group and dialog.id == group_id:
+                        break
+                else:
+                    print("Relay disabled: TG_GROUP_ID missing from dialogs", flush=True)
+                    relay = None
 
         @client.on(events.MessageEdited(chats=[bot.id, group_id], incoming=True))
         async def edited(event):
@@ -102,9 +120,12 @@ async def listen():
 
             # Fragment coordination is independent of mentions and the AI solver.
             if relay_text(task):
-                if is_bot and (not relay or not challenge(task, event.message.date, relay.owner)):
+                if is_bot and (not relay or not (
+                    challenge(task, event.message.date, relay.owner)
+                    or invitation(task, event.message.date)
+                )):
                     inbox.record(event, "review: relay disabled or needs opening/status check")
-                elif relay and (is_bot or event.sender_id in relay.peers):
+                elif relay and (event.sender_id == bot.id or event.sender_id in relay.peers):
                     await relay.handle(event.message)
                 return
 
@@ -234,16 +255,22 @@ async def listen():
             flush=True
         )
 
-        print(
-            "Relay and adaptive routing configured.",
-            flush=True
-        )
-
         if relay:
-            await relay.handle()
+            if relay.live:
+                print("Relay LIVE: sharing and answering enabled", flush=True)
+
+            async def recover():
+                while True:
+                    await relay.handle()
+                    await asyncio.sleep(120)
+
+            recovery = asyncio.create_task(recover())
         await client.run_until_disconnected()
 
     finally:
+        if recovery:
+            recovery.cancel()
+            await asyncio.gather(recovery, return_exceptions=True)
         await client.disconnect()
 
 
