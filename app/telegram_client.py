@@ -51,11 +51,11 @@ def make_client():
     )
 
 
-async def listen():
+async def listen(ready=None):
 
-    recovery = None
+    recovery = []
     client = make_client()
-    await client.connect()
+    inbox = relay = None
 
     lock = asyncio.Lock()
     processed = set()
@@ -67,6 +67,7 @@ async def listen():
 
     try:
 
+        await client.connect()
         if not await client.is_user_authorized():
             raise RuntimeError("Telegram session expired")
 
@@ -98,9 +99,17 @@ async def listen():
                     print("Relay disabled: TG_GROUP_ID missing from dialogs", flush=True)
                     relay = None
 
+        inbox.relay = relay
+        adaptive = os.getenv("ADAPTIVE_CLASSIFY") == "1"
+        print("Adaptive inbox:", ("LIVE" if inbox.live else "dry run") if adaptive else "disabled",
+              flush=True)
+
+        def reserved(text):
+            return bool(re.search(r"\bagent relay\b|\brelay-[a-z0-9]+", text, re.I))
+
         @client.on(events.MessageEdited(chats=[bot.id, group_id], incoming=True))
         async def edited(event):
-            if relay_text(event.raw_text or ""):
+            if reserved(event.raw_text or "") or (event.chat_id == group_id and relay_text(event.raw_text or "")):
                 await handler(event)
             elif event.chat_id == bot.id and event.sender_id == bot.id:
                 inbox.record(event, "review: course message edited")
@@ -109,7 +118,7 @@ async def listen():
             chats=[bot.id, group_id],
             incoming=True
         ))
-        async def handler(event):
+        async def handler(event, recovering=False):
 
             task = event.raw_text or ""
 
@@ -119,7 +128,9 @@ async def listen():
             )
 
             # Fragment coordination is independent of mentions and the AI solver.
-            if relay_text(task):
+            if is_bot and inbox.feedback(event.message):
+                return
+            if reserved(task) or (not is_bot and relay_text(task)):
                 if is_bot and (not relay or not (
                     challenge(task, event.message.date, relay.owner)
                     or invitation(task, event.message.date)
@@ -144,7 +155,7 @@ async def listen():
 
                 key = (event.chat_id, event.id)
 
-                if key in processed:
+                if key in processed and not recovering:
                     return
 
                 processed.add(key)
@@ -159,6 +170,8 @@ async def listen():
                     submissions.popleft()
 
                 if len(submissions) >= 3:
+                    if recovering:
+                        return
                     if is_bot:
                         inbox.record(event, "review: submission rate limit")
                     print(
@@ -264,14 +277,35 @@ async def listen():
                     await relay.handle()
                     await asyncio.sleep(120)
 
-            recovery = asyncio.create_task(recover())
+            recovery.append(asyncio.create_task(recover()))
+
+        if adaptive:
+            async def recover_inbox():
+                while True:
+                    try:
+                        await inbox.recover(client, bot.id,
+                                            lambda t: reserved(t) or uses_original_solver(t), handler)
+                    except Exception as error:
+                        print("Course recovery failed:", type(error).__name__, flush=True)
+                    await asyncio.sleep(60)
+
+            recovery.append(asyncio.create_task(recover_inbox()))
+        if ready:
+            ready.set()
         await client.run_until_disconnected()
 
     finally:
+        if ready:
+            ready.clear()
         if recovery:
-            recovery.cancel()
-            await asyncio.gather(recovery, return_exceptions=True)
+            for job in recovery:
+                job.cancel()
+            await asyncio.gather(*recovery, return_exceptions=True)
         await client.disconnect()
+        if inbox:
+            inbox.db.close()
+        if relay:
+            relay.db.close()
 
 
 if __name__ == "__main__":

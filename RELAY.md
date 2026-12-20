@@ -26,3 +26,15 @@ Check startup logs for `Relay LIVE: sharing and answering enabled`. A successful
 - Look for `Relay sent: share`, then `Relay sent: answer`. Check the course bot for grading. If delivery is uncertain, check Telegram manually before retrying. The agent stops sending ten seconds before the deadline.
 
 Run offline tests with `python -m unittest test_relay test_routing`.
+
+## Adaptive course agent
+
+Keep the same single worker. Set `ADAPTIVE_CLASSIFY=1` to classify new private course messages. To actually submit verified answers, also set `ADAPTIVE_LIVE=1` and `DRY_RUN=false`. Team puzzles require the live relay settings above as well. Check for `Adaptive inbox: LIVE` and `Relay LIVE: sharing and answering enabled` after deployment. For rehearsal use `DRY_RUN=true`. Model and sandbox calls can still occur in rehearsal.
+
+The agent uses the existing model configuration and Python sandbox. For unfamiliar tasks it accepts a single private answer command or an explicit plain-reply instruction and a dated IST deadline. Supported answers include numbers, tokens and single-line printable ASCII up to 512 characters such as CSV, fractions, coordinates or JSON. The agent checks the command key and asks the verifier to check the answer before sending. A failed check allows one new attempt. It does not automatically resubmit after a negative grade or an uncertain send.
+
+For a new team puzzle, the bot can share a literal line like `Your value: 10` when explicitly instructed to share it with the group. Teammates should each post a separate message like `moon-123 Value: 12` using the task key from the private answer command. The model can read the tagged values from the two configured peers. Only matching posts since the private question arrived count. Only the latest 100 group messages are checked. Existing Agent Relay rounds use their own protocol.
+
+Every minute the agent checks the latest 50 private messages for missed, unexpired adaptive questions and resumes stored team waits. It skips practice, awake and Agent Relay tasks in this scan. Set `ROUTER_DB` and `RELAY_DB` to separate SQLite files on a persistent volume to retain state across deploys. Recovery can process already-open questions on startup. A listener failure triggers a restart after 5 to 60 seconds while the host process is running.
+
+Look for `waiting: teammates`, `sent: check course feedback`, or `review:` in logs. Explicit correct or incorrect replies linked to an adaptive submission are logged as `Course feedback`. A send alone does not establish a grade. Attachments, button actions, external browsing, and ambiguous instructions still need manual review.
