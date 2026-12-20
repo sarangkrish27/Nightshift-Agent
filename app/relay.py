@@ -5,14 +5,17 @@ import re
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 
 IST = timezone(timedelta(hours=5, minutes=30))
 KEY = r"relay-[a-zA-Z0-9]{1,64}"
 PART = r"[0-9A-Fa-f]{12}"
 SHARE = re.compile(
-    rf"(?:(?P<key>{KEY})\s+)?(?:your\s+)?(?:fragment\s*#?\s*)?"
-    rf"(?P<number>[123])(?:\s*[:=.)-]\s*|\s+)(?P<value>{PART})", re.I
+    rf"(?:(?P<key>{KEY})(?:\s*[:|–—-]\s*|\s+))?"
+    rf"(?:(?:your|my)\s+)?(?:fragment\s*[:#]?\s*|#)?"
+    rf"(?P<number>[123])(?:\s*[:=.)–—-]\s*|\s+is\s+|\s+)"
+    rf"(?P<value>{PART})[.!]?", re.I
 )
 DEADLINE = re.compile(
     r"Deadline:\s*(\d{1,2} [a-z]{3})(?: (\d{4}))?,\s*"
@@ -21,21 +24,44 @@ DEADLINE = re.compile(
 
 
 def peer_share(text):
-    # Teammates sometimes paste the whole private question into the group.
-    # Only use the explicitly numbered line, bound to its matching round.
-    part = SHARE.fullmatch(text.strip())
+    # Accept one explicit share, including a copied question or a separate
+    # round ID line. Never pick a value from a list or a combined answer.
+    clean = re.sub(r"[`*_\u200b]", "", text.strip()).strip()
+    clean = clean.removesuffix("Share it with your group, not your sign-in details.").strip()
+    part = SHARE.fullmatch(clean)
     if part:
         return part
-    keys = set(re.findall(rf"\b{KEY}\b", text))
-    lines = re.findall(rf"(?im)^\s*Your fragment [123]:\s*{PART}\s*$", text)
-    if len(keys) == len(lines) == 1 and "agent relay" in text.lower():
-        return SHARE.fullmatch(f"{keys.pop()} {lines[0].strip()}")
+    keys = set(re.findall(rf"\b{KEY}\b", clean, re.I))
+    if len(keys) != 1 or len(re.findall(PART, re.sub(KEY, "", clean, flags=re.I))) != 1:
+        return None
+    key = keys.pop()
+    # A teammate may state their share, then ask for another number in prose.
+    # Parse only the opening declaration after the round header.
+    header = re.match(rf"Agent\s+Relay\s*\(\s*{re.escape(key)}\s*\)\s*:\s*", clean, re.I)
+    if header:
+        declaration = re.split(r"[.!;\n](?:\s|$)", clean[header.end():], maxsplit=1)[0]
+        part = SHARE.fullmatch(f"{key} {declaration.strip()}")
+        if part:
+            return part
+    lines = [line.strip() for line in clean.splitlines() if line.strip()]
+    candidates = [line for line in lines if SHARE.fullmatch(line)]
+    if len(candidates) != 1:
+        return None
+    line = candidates[0]
+    if "agent relay" in clean.lower() or sorted(lines) == sorted([line, key]):
+        return SHARE.fullmatch(f"{key} {line}")
     return None
 
 
 def relay_text(text):
-    return bool(re.search(r"\bagent relay\b|\brelay-[a-z0-9]+|\b(?:your )?fragment [123]\s*:", text, re.I)
-                or SHARE.fullmatch(text.strip()))
+    return bool(re.search(r"\bagent relay\b|\brelay-[a-z0-9]+|\bfragment\s*[:#]?\s*[123]\b", text, re.I)
+                or peer_share(text))
+
+
+@lru_cache(maxsize=512)
+def log_skip(message_id, reason):
+    # History is replayed every poll. Avoid repeating diagnostics or logging codes.
+    print("Relay skipped group message", message_id, reason, flush=True)
 
 
 def challenge(text, sent_at, owner):
@@ -108,6 +134,8 @@ class Relay:
             CREATE TABLE IF NOT EXISTS rounds(
               scope TEXT, k TEXT, source INTEGER, opened REAL, number INTEGER, value TEXT,
               due REAL, blocked INTEGER DEFAULT 0, PRIMARY KEY(scope,k));
+            CREATE TABLE IF NOT EXISTS invitations(
+              scope TEXT, k TEXT, due REAL, announced REAL, PRIMARY KEY(scope,k,due));
             CREATE TABLE IF NOT EXISTS pieces(
               scope TEXT, k TEXT, sender INTEGER, number INTEGER, value TEXT,
               PRIMARY KEY(scope,k,sender,number,value));
@@ -154,7 +182,13 @@ class Relay:
     def observe(self, message):
         text = (message.raw_text or "").strip()
         if message.fwd_from:
-            return
+            origin = getattr(message.fwd_from, "from_id", None)
+            if not (message.chat_id == self.group and message.sender_id in self.peers
+                    and getattr(origin, "user_id", None) == self.bot
+                    and "agent relay" in text.lower() and re.search(KEY, text)):
+                if message.chat_id == self.group and relay_text(text):
+                    log_skip(message.id, "unverified forward")
+                return
         if message.out:
             # A redeploy can lose the local SQLite file. Recover our own
             # previous group actions before trying to send them again.
@@ -184,25 +218,42 @@ class Relay:
                     AND (number<>? OR value<>? OR due<>?)""",
                     (self.scope, key, number, value, due))
             return
-        if message.chat_id != self.group or message.sender_id not in self.peers:
+        if message.chat_id != self.group:
+            return
+        if message.sender_id not in self.peers:
+            if message.sender_id != self.bot and relay_text(text):
+                log_skip(message.id, "sender outside RELAY_PEERS")
             return
         part = peer_share(text)
         if not part:
+            if relay_text(text) or re.search(PART, text):
+                log_skip(message.id, "expected one numbered fragment")
             return
         rounds = self.active()
+        if part["key"] and not any(row["k"] == part["key"] for row in rounds):
+            log_skip(message.id, "no matching active round")
         for row in rounds:
             if part["key"]:
                 if part["key"] != row["k"]:
                     continue
-            elif len(rounds) != 1 or message.date.timestamp() < row["opened"]:
-                # Untagged fragments are ambiguous before this account opened the round.
-                continue
+            else:
+                # A teammate can open first. Only a matching verified invitation
+                # can move the start of the untagged window earlier.
+                invite = self.db.execute(
+                    "SELECT announced FROM invitations WHERE scope=? AND k=? AND due=?",
+                    (self.scope, row["k"], row["due"])).fetchone()
+                start = min(row["opened"], invite[0]) if invite else row["opened"]
+                if len(rounds) != 1 or message.date.timestamp() < start:
+                    log_skip(message.id, "untagged share outside unique round window")
+                    continue
             if message.date.timestamp() >= row["due"]:
                 continue
             with self.db:
-                self.db.execute("INSERT OR IGNORE INTO pieces VALUES(?,?,?,?,?)",
-                                (self.scope, row["k"], message.sender_id,
-                                 int(part["number"]), part["value"]))
+                inserted = self.db.execute(
+                    "INSERT OR IGNORE INTO pieces VALUES(?,?,?,?,?)",
+                    (self.scope, row["k"], message.sender_id, int(part["number"]), part["value"]))
+                if inserted.rowcount:
+                    print("Relay collected fragment", part["number"], "from group message", message.id, flush=True)
 
     async def open_invitation(self, message):
         if (message.sender_id != self.bot or message.chat_id not in (self.bot, self.group)
@@ -212,6 +263,10 @@ class Relay:
         if not invite or invite[1] <= time.time() + 10:
             return
         key, due = invite
+        with self.db:
+            self.db.execute("""INSERT INTO invitations VALUES(?,?,?,?)
+                ON CONFLICT(scope,k,due) DO UPDATE SET announced=min(announced,excluded.announced)""",
+                (self.scope, key, due, message.date.timestamp()))
         if self.db.execute("SELECT 1 FROM rounds WHERE scope=? AND k=?",
                            (self.scope, key)).fetchone():
             return
@@ -286,10 +341,12 @@ class Relay:
                     self.observe(message)
                     await self.open_invitation(message)
                 if message is None or (message.chat_id == self.bot and self.active()):
-                    async for item in self.client.iter_messages(self.group, limit=100):
-                        self.observe(item)
-                        if message is None and item.sender_id == self.bot:
+                    group = [item async for item in self.client.iter_messages(self.group, limit=100)]
+                    for item in group:
+                        if item.sender_id == self.bot:
                             await self.open_invitation(item)
+                    for item in group:
+                        self.observe(item)
                 await self.advance()
             except Exception as exc:
                 print("Relay requires review:", type(exc).__name__, flush=True)

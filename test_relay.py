@@ -168,3 +168,86 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         await self.relay.handle()
         self.assertEqual(self.client.send_message.await_count, 1)
         self.assertTrue(self.client.send_message.await_args.args[1].startswith("/answer@"))
+
+    async def test_early_share_after_verified_invite(self):
+        invite = message(f"Agent Relay. Deadline: 17 Dec, 06:00 am IST. /open {KEY}", 10, -1)
+        invite.date -= timedelta(minutes=3)
+        early = message("My fragment #2 — `222222222222`", 40, -1)
+        early.date -= timedelta(minutes=2)
+        self.assertTrue(relay_text(early.raw_text))
+        self.history[-1] = [piece(3, 30), early, invite]
+        await self.relay.handle(message(QUESTION))
+        await self.worker().handle()
+        self.assertEqual(self.client.send_message.await_count, 2)
+        self.assertEqual(self.client.send_message.await_args.args,
+                         (-1, f"/answer@tdsiitmbot {KEY} 111111111111-222222222222-333333333333"))
+
+    async def test_forward_requires_verified_course_bot(self):
+        await self.relay.handle(message(QUESTION))
+        await self.relay.handle(piece(3, 30))
+        question = QUESTION.replace("fragment 1: 111111111111", "fragment 2: 222222222222")
+        forwarded = message(question, 40, -1)
+        forwarded.fwd_from = SimpleNamespace(from_id=SimpleNamespace(user_id=99))
+        await self.relay.handle(forwarded)
+        self.assertEqual(self.client.send_message.await_count, 1)
+        forwarded.fwd_from.from_id.user_id = 10
+        await self.relay.handle(forwarded)
+        self.assertEqual(self.client.send_message.await_count, 2)
+
+    async def test_ambiguous_shares_and_multiline_round(self):
+        await self.relay.handle(message(QUESTION))
+        await self.relay.handle(piece(3, 30))
+        for text in ["222222222222", f"{KEY}\nFragment 2: 222222222222\nFragment 3: 333333333333",
+                     f"Agent Relay {KEY}\nFragment 2: 222222222222\nrelay-other"]:
+            await self.relay.handle(message(text, 40, -1))
+        self.assertEqual(self.client.send_message.await_count, 1)
+        await self.relay.handle(message(f"**Fragment 2:** 222222222222\n{KEY}", 40, -1))
+        self.assertEqual(self.client.send_message.await_count, 2)
+
+    async def test_copied_fragment_with_sharing_instruction(self):
+        await self.relay.handle(message(QUESTION))
+        await self.relay.handle(piece(3, 30))
+        await self.relay.handle(message(
+            "Your fragment 2: 222222222222\nShare it with your group, not your sign-in details.",
+            40, -1))
+        self.assertEqual(self.client.send_message.await_count, 2)
+
+    async def test_different_invitation_cannot_extend_window(self):
+        invite = message("Agent Relay. Deadline: 17 Dec, 06:00 am IST. /open relay-other", 10, -1)
+        invite.date -= timedelta(minutes=3)
+        early = message("2: 222222222222", 40, -1)
+        early.date -= timedelta(minutes=2)
+        await self.relay.handle(invite)
+        self.history[-1] = [piece(3, 30), early]
+        await self.relay.handle(message(QUESTION))
+        self.assertEqual([c.args[1].split()[0] for c in self.client.send_message.await_args_list],
+                         ["/open", KEY])
+
+    async def test_conversational_share_followed_by_request_and_answers(self):
+        second = message(f"Agent Relay ({KEY}): my fragment 2 is "
+                         "222222222222. Still need fragment 3 from the third member, "
+                         "please post it here.", 40, -1)
+        third = piece(3, 30)
+        joined = "111111111111-222222222222-333333333333"
+        await self.relay.handle(message(QUESTION))
+        await self.relay.handle(second)
+        self.assertEqual(self.client.send_message.await_count, 1)
+        await self.relay.handle(third)
+        self.assertEqual(self.client.send_message.await_args.args,
+                         (-1, f"/answer@tdsiitmbot {KEY} {joined}"))
+        self.history[-1] = [message(f"/answer {KEY} {joined}", 40, -1),
+                            message(f"/answer@tdsiitmbot {KEY} {joined}", 30, -1),
+                            third, second]
+        await self.worker().handle()
+        self.assertEqual(self.client.send_message.await_count, 2)
+        self.assertEqual(self.relay.db.execute("SELECT count(*) FROM pieces").fetchone()[0], 2)
+
+    async def test_conversational_share_rejects_ambiguous_or_invalid_values(self):
+        await self.relay.handle(message(QUESTION))
+        await self.relay.handle(piece(3, 30))
+        for body in ["my fragment 2 is 222222222222. Or 444444444444.",
+                     "my fragment 2 is 222222222222. See relay-other.",
+                     "my fragment 2 is 2222222222220. Still need fragment 3.",
+                     "Is your fragment 2: 222222222222?"]:
+            await self.relay.handle(message(f"Agent Relay ({KEY}): {body}", 40, -1))
+        self.assertEqual(self.client.send_message.await_count, 1)
