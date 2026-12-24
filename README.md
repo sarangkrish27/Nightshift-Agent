@@ -1,6 +1,6 @@
 # NightShift Agent · TDS Telegram assistant
 
-P2 Agent is a Python assistant for the **Tools in Data Science (TDS) P2 project at IIT Madras**. It listens for course questions on Telegram, solves supported tasks, and coordinates three-person Agent Relay rounds. It can recover some missed questions and unfinished rounds when the process restarts.
+NightShift Agent is a Python assistant for the **Tools in Data Science (TDS) P2 project at IIT Madras**. It listens for course questions on Telegram, solves supported tasks, and coordinates three-person Agent Relay rounds. It can recover some missed questions and unfinished rounds when the process restarts.
 
 The assistant signs in through **your Telegram user account** using Telethon. Live replies appear under your name. Start in dry-run mode, use it only where automation is permitted, and keep the session string private.
 
